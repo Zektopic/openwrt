@@ -4,16 +4,59 @@
 import * as fs from 'fs';
 
 const WG = '/usr/bin/wg';
+const WG_WATCHDOG = '/usr/bin/wireguard_watchdog';
+
+function watchdog_service(iface) {
+	return sprintf('wireguard_watchdog_%s', iface);
+}
+
+function watchdog_start(iface) {
+	let msg = {
+		name: watchdog_service(iface),
+		instances: {
+			main: {
+				command: [ WG_WATCHDOG, iface ],
+				respawn: [ '3600', '1', '10' ],
+				stdout: true,
+				stderr: true
+			}
+		}
+	};
+
+	system([ 'ubus', 'call', 'service', 'set', sprintf('%J', msg) ]);
+}
+
+function watchdog_stop(iface) {
+	system([ 'ubus', '-S', 'call', 'service', 'delete', sprintf('%J', { name: watchdog_service(iface) }) ]);
+}
+
+// A peer using an IP address directly has nothing to re-resolve.
+function has_named_endpoint(peers) {
+	for (let peer in peers) {
+		let host = peer.endpoint_host;
+		if (host && !match(host, /^[0-9]{1,3}(\.[0-9]{1,3}){3}$/) && index(host, ':') < 0)
+			return true;
+	}
+
+	return false;
+}
 
 function wg_exists() {
 	return fs.access(WG, fs.F_OK);
+}
+
+// The commands below run without a shell, so their errors reach the log.
+// Checking for the link keeps a renew and the teardown of a link that is
+// already gone from logging one.
+function link_exists(iface) {
+	return fs.access(`/sys/class/net/${iface}`);
 }
 
 function ensure_key_is_generated(cursor, section_name) {
 	let private_key = cursor.get('network', section_name, 'private_key');
 
 	if (!private_key || private_key == 'generate') {
-		let proc = fs.popen(`${WG} genkey`);
+		let proc = fs.popen([ WG, 'genkey' ]);
 		if (!proc)
 			return null;
 
@@ -142,7 +185,7 @@ function resolves(host) {
 	if (match(host, /^[0-9.]+$/) || index(host, ':') >= 0)
 		return true;
 
-	let proc = fs.popen(sprintf("nslookup '%s' 2>/dev/null", replace(host, "'", "'\\''")), 'r');
+	let proc = fs.popen([ 'nslookup', host ], 'r');
 	if (!proc)
 		return false;
 
@@ -168,7 +211,8 @@ function proto_setup(proto) {
 		return;
 	}
 
-	system([ 'ip', 'link', 'add', 'dev', iface, 'type', 'wireguard' ]);
+	if (!link_exists(iface))
+		system([ 'ip', 'link', 'add', 'dev', iface, 'type', 'wireguard' ]);
 
 	if (config.mtu)
 		system([ 'ip', 'link', 'set', 'mtu', sprintf('%d', int(config.mtu)), 'dev', iface ]);
@@ -243,8 +287,7 @@ function proto_setup(proto) {
 		}
 	}
 
-	// iface has passed the allowlist above; keep it a single shell argument.
-	let wg_proc = fs.popen(`${WG} syncconf '${iface}' /dev/stdin`, 'w');
+	let wg_proc = fs.popen([ WG, 'syncconf', iface, '/dev/stdin' ], 'w');
 	if (!wg_proc) {
 		warn('Failed to run wg syncconf for ', iface, '\n');
 		proto.setup_failed();
@@ -300,7 +343,7 @@ function proto_setup(proto) {
 	}
 
 	if (config.nohostroute != '1') {
-		let endpoints_proc = fs.popen(`${WG} show '${iface}' endpoints`);
+		let endpoints_proc = fs.popen([ WG, 'show', iface, 'endpoints' ]);
 		if (endpoints_proc) {
 			let endpoints_data = endpoints_proc.read('all');
 			endpoints_proc.close();
@@ -315,7 +358,7 @@ function proto_setup(proto) {
 					continue;
 
 				let endpoint = parts[1];
-				let addr_match = match(endpoint, regexp('\\[?([0-9.:a-f]+)\\]?:([0-9]+)'));
+				let addr_match = match(endpoint, /\[?([0-9.:a-f]+)\]?:([0-9]+)/);
 				if (addr_match && length(addr_match) > 1)
 					proto.add_host_dependency(addr_match[1], config.tunlink);
 			}
@@ -323,17 +366,22 @@ function proto_setup(proto) {
 	}
 
 	proto.update_link(true, link_data);
+
+	watchdog_stop(iface);
+	if (config.watchdog == '1' && has_named_endpoint(config.peers))
+		watchdog_start(iface);
 }
 
 function proto_teardown(proto) {
 	let iface = proto.iface;
-
 	if (match(iface + "", /[^a-zA-Z0-9_.-]/)) {
 		warn('Invalid interface name: ', iface, '\n');
 		return;
 	}
 
-	system([ 'ip', 'link', 'del', 'dev', iface ]);
+	watchdog_stop(iface);
+	if (link_exists(iface))
+		system([ 'ip', 'link', 'del', 'dev', iface ]);
 	proto.update_link(false);
 }
 

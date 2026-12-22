@@ -55,6 +55,13 @@ def parse_args():
     return args
 
 
+def get_licenses(field: str) -> list:
+    if re.search(r"\s(AND|OR|WITH)\s", field):
+        return [{"expression": field}]
+
+    return [{"license": {"name": name}} for name in field.split()]
+
+
 def get_apk_sbom(file_obj, installed: set) -> list:
     packages: dict = json.load(file_obj)
     components: list = []
@@ -98,7 +105,7 @@ def get_apk_sbom(file_obj, installed: set) -> list:
 
         license_val = package.get("license")
         if license_val:
-            element["licenses"] = [{"license": {"name": l}} for l in license_val.split()]
+            element["licenses"] = get_licenses(license_val)
 
         components.append(element)
 
@@ -150,9 +157,7 @@ def get_opkg_sbom(text: str, installed: set) -> list:
 
         license_str = fields.get("license")
         if license_str:
-            element["licenses"] = [
-                {"license": {"name": license}} for license in license_str.split()
-            ]
+            element["licenses"] = get_licenses(license_str)
         components.append(element)
 
     return components
